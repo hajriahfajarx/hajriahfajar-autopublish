@@ -247,10 +247,30 @@ async function main() {
       console.log(`Validation found ${result.issues.length} issue(s), attempt ${attempt}/${MAX_FIX_ATTEMPTS} to fix:`);
       result.issues.forEach((i) => console.log(`  - ${i}`));
 
-      const fixedHtmlResponse = await fixArticleHtml(aiClients, config.gemini.models, parsed.html, result.issues);
-      const fixedHtmlMatch = fixedHtmlResponse.match(/```(?:html)?\s*\n([\s\S]*?)\n```/i);
-      if (fixedHtmlMatch) {
-        parsed = { ...parsed, html: fixedHtmlMatch[1].trim() };
+      // fixArticleHtml only ever rewrites BAGIAN B (the HTML) -- it has no
+      // way to fill in empty/invalid BAGIAN A metadata fields. Seen in
+      // practice: a weak fallback model left every BAGIAN A field blank,
+      // and this loop still spent its remaining attempts "fixing" HTML that
+      // was never the problem, reporting the exact same issues unchanged
+      // each time. When any issue is a BAGIAN A field, write the whole
+      // article fresh instead (reuses writeArticle, no new Gemini call
+      // needed) -- it naturally produces a new BAGIAN A and BAGIAN B
+      // together, so any HTML issues get fixed as a side effect too.
+      const hasMetaIssues = result.issues.some((i) => i.includes("BAGIAN A"));
+      if (hasMetaIssues) {
+        console.log("Issue(s) include empty/invalid BAGIAN A metadata -- rewriting the whole article instead of patching HTML.");
+        try {
+          const rawResponse = await writeArticle(aiClients, config.gemini.models, styleGuideTemplate, topic, category.label, researchResults);
+          parsed = parseGeminiArticleResponse(rawResponse);
+        } catch (err) {
+          console.log(`Rewrite attempt ${attempt} didn't parse either: ${err.message}`);
+        }
+      } else {
+        const fixedHtmlResponse = await fixArticleHtml(aiClients, config.gemini.models, parsed.html, result.issues);
+        const fixedHtmlMatch = fixedHtmlResponse.match(/```(?:html)?\s*\n([\s\S]*?)\n```/i);
+        if (fixedHtmlMatch) {
+          parsed = { ...parsed, html: fixedHtmlMatch[1].trim() };
+        }
       }
       result = validateArticle(parsed);
     }
