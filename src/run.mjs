@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 import { loadConfig } from "./config.mjs";
-import { getActiveCategories, ALL_CATEGORIES } from "./categories.mjs";
+import { getActiveCategories, ALL_CATEGORIES, dueCategories, rotateFor } from "./categories.mjs";
 import { getOAuthClient } from "./googleAuth.mjs";
 import { readLogRows, appendLogRow, ensureHeaderRow } from "./sheets.mjs";
 import { createGeminiClients, pickTopic, pickTrendingTopic, writeArticle, fixArticleHtml } from "./gemini.mjs";
@@ -112,7 +112,15 @@ async function main() {
 
     console.log(`Loaded ${pastLog.length} past log row(s). Picking a new topic...`);
 
-    const isMorning = windowId === "morning";
+    // Satu artikel per kategori per hari: kerjakan kategori pertama yang belum terisi.
+    const tz = config.publishWindow.timezone;
+    const due = dueCategories(categories, pastLog, dateStringInTz(new Date(), tz), (d) => dateStringInTz(new Date(d), tz));
+    if (!due.length) {
+      console.log("Semua kategori aktif sudah punya artikel hari ini — selesai.");
+      return;
+    }
+    // Jendela pagi tetap untuk berita teknologi (RSS), selama Digital Insights belum terisi.
+    const isMorning = windowId === "morning" && due.some((c) => c.slug === "digital-insights");
     let newsCandidates = [];
     let trendingNotes = [];
     if (isMorning) {
@@ -149,7 +157,7 @@ async function main() {
       // current material to pick from/around instead, same "optional,
       // never fatal" treatment as above.
       try {
-        const categoryQuery = categories.map((c) => c.label).join(", ");
+        const categoryQuery = due[0].description;
         const trending = await findTrending(config.tavilyApiKey, `tren terbaru seputar ${categoryQuery}`, { days: 5, maxResults: 6 });
         trendingNotes = trending.results.map((r) => ({ title: r.title, content: (r.content || "").slice(0, 400) }));
         console.log(`Tavily found ${trendingNotes.length} trending note(s) for topic picking.`);
@@ -161,7 +169,7 @@ async function main() {
     const pick = (extraAvoid = []) =>
       isMorning
         ? pickTrendingTopic(aiClients, config.gemini.models, { newsCandidates, pastLog, extraAvoid })
-        : pickTopic(aiClients, config.gemini.models, { categories, pastLog, extraAvoid, trendingNotes });
+        : pickTopic(rotateFor(aiClients, due[0].slug), config.gemini.models, { categories: [due[0]], pastLog, extraAvoid, trendingNotes });
 
     let topic = await pick();
     if (isLikelyDuplicate(topic, pastLog)) {
@@ -171,7 +179,8 @@ async function main() {
 
     // Morning always forces Digital Insights, which may not be in the active
     // rotation list (categories), so resolve against the full category table.
-    const category = isMorning ? ALL_CATEGORIES["digital-insights"] : categories.find((c) => c.slug === topic.category);
+    const category = isMorning ? { slug: "digital-insights", ...ALL_CATEGORIES["digital-insights"] } : due[0];
+    const clients = rotateFor(aiClients, category.slug);
     console.log(`Topic chosen: [${category.label}] "${topic.titleId}" / "${topic.titleEn}"`);
 
     // Optional: real, current reference material for the CHOSEN topic, so
@@ -188,13 +197,20 @@ async function main() {
       }
     }
 
+    if (category.needsResearch && !researchResults?.length) {
+      console.error(`${category.menu} wajib punya bahan riset (TAVILY_API_KEY). NOT publishing.`);
+      await appendLogRow(auth, config.sheetId, { date: new Date().toISOString(), status: "failed", category: category.label, titleId: topic.titleId, titleEn: topic.titleEn, targetKeyword: topic.targetKeyword, reason: "Tidak ada bahan riset", window: windowId });
+      process.exitCode = 1;
+      return;
+    }
+
     console.log("Writing full article...");
     let parsed = null;
     let writeFailureReason = null;
     for (let writeAttempt = 1; writeAttempt <= MAX_WRITE_ATTEMPTS; writeAttempt++) {
       let rawResponse;
       try {
-        rawResponse = await writeArticle(aiClients, config.gemini.models, styleGuideTemplate, topic, category.label, researchResults);
+        rawResponse = await writeArticle(clients, config.gemini.models, styleGuideTemplate, topic, category.label, researchResults);
         parsed = parseGeminiArticleResponse(rawResponse);
         // thumbnailPrompt/altText are cosmetic (they only feed the thumbnail
         // generator, never the article content) and a weaker fallback model
@@ -260,13 +276,13 @@ async function main() {
       if (hasMetaIssues) {
         console.log("Issue(s) include empty/invalid BAGIAN A metadata -- rewriting the whole article instead of patching HTML.");
         try {
-          const rawResponse = await writeArticle(aiClients, config.gemini.models, styleGuideTemplate, topic, category.label, researchResults);
+          const rawResponse = await writeArticle(clients, config.gemini.models, styleGuideTemplate, topic, category.label, researchResults);
           parsed = parseGeminiArticleResponse(rawResponse);
         } catch (err) {
           console.log(`Rewrite attempt ${attempt} didn't parse either: ${err.message}`);
         }
       } else {
-        const fixedHtmlResponse = await fixArticleHtml(aiClients, config.gemini.models, parsed.html, result.issues);
+        const fixedHtmlResponse = await fixArticleHtml(clients, config.gemini.models, parsed.html, result.issues);
         const fixedHtmlMatch = fixedHtmlResponse.match(/```(?:html)?\s*\n([\s\S]*?)\n```/i);
         if (fixedHtmlMatch) {
           parsed = { ...parsed, html: fixedHtmlMatch[1].trim() };

@@ -67,7 +67,7 @@ export function loadConfig() {
       id: process.env.PUBLISH_WINDOW_ID || "manual",
       timezone: process.env.PUBLISH_TIMEZONE || "Asia/Jakarta",
     },
-    activeCategories: process.env.ACTIVE_CATEGORIES || "digital-insights,faith-society,productivity,performance-mindset",
+    activeCategories: process.env.ACTIVE_CATEGORIES || "digital-insights,listicle,trending,sports,health,productivity,performance-mindset,faith-society",
     // Not a GitHub secret — local-only override for manually testing the
     // pipeline without actually publishing live. Defaults to false (real
     // auto-publish) everywhere this isn't explicitly set.
